@@ -27,6 +27,11 @@ const MAX_SCORE = 1000;
 // matching the league's Wed-Tue week boundary) - anything older is excluded.
 const STATS_START_DATE = "2026-07-29";
 
+// Weeks starting on/after this date break points ties using average raw
+// score instead of points-per-game (a Wednesday; first applied to the week
+// of 25 Nov 2026, which Ewan and James tied on 55 points).
+const RAW_AVG_TIEBREAK_FROM = "2026-11-25";
+
 let players = [];          // all league players, alphabetical
 let results = [];          // every score doc ever submitted: { date, player, score }
 let selectedPlayer = "";   // whoever is currently chosen in the dropdown
@@ -574,10 +579,12 @@ function rankDay(entries) {
 function computeWeekStandings(weekStart) {
     const totals = {};
     const played = {};
+    const rawTotals = {};
 
     players.forEach(player => {
         totals[player] = 0;
         played[player] = 0;
+        rawTotals[player] = 0;
     });
 
     for (let offset = 0; offset < 7; offset++) {
@@ -587,19 +594,34 @@ function computeWeekStandings(weekStart) {
         if (!isDayFinalized(date, dayEntries.length)) continue;
         if (dayEntries.length === 0) continue;
 
-        rankDay(dayEntries).forEach(({ player, points }) => {
+        rankDay(dayEntries).forEach(({ player, score, points }) => {
             totals[player] += points;
+            rawTotals[player] += score;
             played[player] += 1;
         });
     }
 
+    // From RAW_AVG_TIEBREAK_FROM onwards, points ties are broken by average
+    // raw MapTap score; earlier weeks keep the original points-per-game
+    // tiebreak so past winners don't change.
+    const useRawAvg = weekStart >= RAW_AVG_TIEBREAK_FROM;
+
     return players
-        .map(player => ({ player, points: totals[player], played: played[player] }))
+        .map(player => ({
+            player,
+            points: totals[player],
+            played: played[player],
+            avgScore: played[player] > 0 ? rawTotals[player] / played[player] : 0,
+        }))
         .sort((a, b) => {
             if (b.points !== a.points) return b.points - a.points;
-            const avgA = a.played > 0 ? a.points / a.played : 0;
-            const avgB = b.played > 0 ? b.points / b.played : 0;
-            if (avgB !== avgA) return avgB - avgA;
+            if (useRawAvg) {
+                if (b.avgScore !== a.avgScore) return b.avgScore - a.avgScore;
+            } else {
+                const avgA = a.played > 0 ? a.points / a.played : 0;
+                const avgB = b.played > 0 ? b.points / b.played : 0;
+                if (avgB !== avgA) return avgB - avgA;
+            }
             return a.player.localeCompare(b.player);
         });
 }
