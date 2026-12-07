@@ -32,6 +32,10 @@ const STATS_START_DATE = "2026-07-29";
 // of 25 Nov 2026, which Ewan and James tied on 55 points).
 const RAW_AVG_TIEBREAK_FROM = "2026-11-25";
 
+// Minimum days someone has to have played in a week to be eligible for
+// Chief Chump, so sitting most of the week out can't land you the title.
+const CHUMP_MIN_DAYS_PLAYED = 3;
+
 let players = [];          // all league players, alphabetical
 let results = [];          // every score doc ever submitted: { date, player, score }
 let selectedPlayer = "";   // whoever is currently chosen in the dropdown
@@ -351,6 +355,7 @@ const TODAY_ENTRIES_COLUMNS = {
     weekAvg: "Week Avg",
     allTimeAvg: "All-Time Avg",
     wins: "🏆",
+    chumps: "📉",
 };
 
 let todayEntriesSort = { key: "score", direction: "desc" };
@@ -365,6 +370,7 @@ function renderTodayEntries() {
 
     const weekStart = getLeagueWeek();
     const winCounts = computeWinCounts();
+    const chumpCounts = computeChumpCounts();
 
     // Rank whoever's entered so far (live, before the day is finalized).
     // The rank badge always reflects today's actual placement, regardless
@@ -375,6 +381,7 @@ function renderTodayEntries() {
         weekAvg: computeWeekAverage(entry.player, weekStart),
         allTimeAvg: computeAllTimeAverage(entry.player),
         wins: winCounts[entry.player] || 0,
+        chumps: chumpCounts[entry.player] || 0,
     }));
 
     const pending = players
@@ -386,6 +393,7 @@ function renderTodayEntries() {
             weekAvg: computeWeekAverage(player, weekStart),
             allTimeAvg: computeAllTimeAverage(player),
             wins: winCounts[player] || 0,
+            chumps: chumpCounts[player] || 0,
         }));
 
     const rows = sortTodayEntries(ranked, pending);
@@ -395,7 +403,7 @@ function renderTodayEntries() {
 
     const sortedCol = key => (todayEntriesSort.key === key ? " sort-active" : "");
 
-    rows.forEach(({ player, score, weekAvg, allTimeAvg, wins, pending }) => {
+    rows.forEach(({ player, score, weekAvg, allTimeAvg, wins, chumps, pending }) => {
         const row = document.createElement("div");
         row.className = "entry-row entry-row-clickable";
         row.addEventListener("click", () => openPlayerStatsModal(player));
@@ -413,6 +421,7 @@ function renderTodayEntries() {
             <span class="stat-value${sortedCol("weekAvg")}">${formatAverage(weekAvg)}</span>
             <span class="stat-value${sortedCol("allTimeAvg")}">${formatAverage(allTimeAvg)}</span>
             <span class="stat-value ${wins > 0 ? "stat-wins" : "stat-wins-zero"}${sortedCol("wins")}">${wins}</span>
+            <span class="stat-value ${chumps > 0 ? "stat-chumps" : "stat-chumps-zero"}${sortedCol("chumps")}">${chumps}</span>
         `;
 
         container.appendChild(row);
@@ -455,7 +464,7 @@ function buildTodayEntriesHeader() {
 
 // Combines and sorts today's entered ("ranked") and not-yet-entered
 // ("pending") rows for display. Sorting by a stat that exists regardless of
-// whether someone's played today (week/all-time average, wins) considers
+// whether someone's played today (week/all-time average, wins, chumps) considers
 // everyone together, so the sort isn't limited to just today's players.
 // Sorting by today's score only makes sense for players who've actually
 // entered, so pending players stay grouped below, alphabetically, same as
@@ -768,9 +777,55 @@ function computeWinCounts() {
 }
 
 // ======================================
+// CHIEF CHUMP
+// (the mirror image of a weekly win: whoever finished a completed week
+// with the fewest points per game - only players with CHUMP_MIN_DAYS_PLAYED+ days count)
+// ======================================
+
+// The week's chump, or null if there isn't a meaningful one (fewer than two
+// eligible players, or nobody scored any points). Only players who played
+// at least CHUMP_MIN_DAYS_PLAYED days that week are eligible. The chump is
+// whoever has the fewest points per game played (so playing fewer days
+// doesn't count against you); ties go to whoever has the lower average raw
+// score, then alphabetically as a last resort.
+function computeWeekChump(weekStart) {
+    const standings = computeWeekStandings(weekStart);
+
+    if (!standings.length || standings[0].points === 0) return null;
+
+    const eligible = standings.filter(s => s.played >= CHUMP_MIN_DAYS_PLAYED);
+    if (eligible.length < 2) return null;
+
+    eligible.sort((a, b) => {
+        const ppgA = a.points / a.played;
+        const ppgB = b.points / b.played;
+        if (ppgA !== ppgB) return ppgA - ppgB;
+        if (a.avgScore !== b.avgScore) return a.avgScore - b.avgScore;
+        return a.player.localeCompare(b.player);
+    });
+
+    return eligible[0].player;
+}
+
+// Tallies Chief Chump finishes per player: one per completed week.
+function computeChumpCounts() {
+    const currentWeek = getLeagueWeek();
+    const chumpCounts = {};
+
+    getAllLeagueWeeks().forEach(week => {
+        if (week === currentWeek) return;
+
+        const chump = computeWeekChump(week);
+        if (chump) chumpCounts[chump] = (chumpCounts[chump] || 0) + 1;
+    });
+
+    return chumpCounts;
+}
+
+// ======================================
 // PLAYER STATS MODAL
 // (a graph of one player's stats over time, opened by clicking their row
-// in the Player Summary table - each of the 3 stats it can show is
+// in the Player Summary table - each of the 4 stats it can show is
 // plotted with one point per league week)
 // ======================================
 
@@ -788,6 +843,12 @@ const PLAYER_STAT_TYPES = {
     wins: {
         color: "#fbbf24",
         compute: computePlayerWinsSeries,
+        yFormat: value => Math.round(value),
+        yMin: 0,
+    },
+    chumps: {
+        color: "#f87171",
+        compute: computePlayerChumpsSeries,
         yFormat: value => Math.round(value),
         yMin: 0,
     },
@@ -842,6 +903,23 @@ function computePlayerWinsSeries(player) {
         if (winner && winner.player === player && winner.points > 0) {
             cumulative += 1;
         }
+
+        series.push({ weekStart, value: cumulative });
+    });
+
+    return series;
+}
+
+// Cumulative Chief Chump count over time - mirrors computeChumpCounts().
+function computePlayerChumpsSeries(player) {
+    const currentWeek = getLeagueWeek();
+    let cumulative = 0;
+    const series = [];
+
+    getAllLeagueWeeks().forEach(weekStart => {
+        if (weekStart === currentWeek) return;
+
+        if (computeWeekChump(weekStart) === player) cumulative += 1;
 
         series.push({ weekStart, value: cumulative });
     });
